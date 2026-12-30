@@ -1,0 +1,600 @@
+<# :
+@echo off
+setlocal
+set "SCRIPT_BAT=%~f0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -Command "& ([scriptblock]::Create([IO.File]::ReadAllText($env:SCRIPT_BAT)))"
+exit /b
+#>
+$ErrorActionPreference = 'Stop'
+
+# --- Administrador: si no lo es, se relanza pidiendo permisos ---
+$yo = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $yo.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    try { Start-Process -FilePath $env:SCRIPT_BAT -Verb RunAs } catch { }
+    return
+}
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+trap {
+    [void][Windows.MessageBox]::Show("No se ha podido abrir o continuar el programa.`n`n$($_.Exception.Message)", 'Mantenimiento de Windows', 'OK', 'Error')
+    break
+}
+
+# --- Pasos, en el orden en que se ejecutan ---
+$sys = "$env:SystemRoot\System32"
+
+# Estos dos bloques se pasan a otro PowerShell entre comillas dobles: dentro, solo comillas simples
+$guionRed = @'
+$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'
+function Eco($ip) { try { (New-Object Net.NetworkInformation.Ping).Send($ip, 2000).Status -eq 'Success' } catch { $false } }
+function Tcp($ip) { $c = New-Object Net.Sockets.TcpClient; try { $t = $c.ConnectAsync($ip, 443); $t.Wait(3000) -and $c.Connected } catch { $false } finally { $c.Close() } }
+function Web { try { [string](Invoke-WebRequest 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 10).Content } catch { '' } }
+function Di($que, $ok) { if ($ok) { $que + ': bien' } else { $que + ': FALLA' } }
+
+$ad = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })
+if (-not $ad.Count) { 'Adaptador de red: ninguno conectado'; exit 10 }
+'Adaptadores conectados: ' + (($ad | ForEach-Object { $_.Name }) -join ', ')
+
+$con = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -or $_.IPv6DefaultGateway })
+if (-not $con.Count) { 'IP del router: FALLA, ningun adaptador tiene puerta de enlace'; exit 11 }
+$gw = @($con | ForEach-Object { $_.IPv4DefaultGateway } | ForEach-Object { $_.NextHop } | Where-Object { $_ -and $_ -ne '0.0.0.0' })
+'IP: ' + (($con | ForEach-Object { $_.IPv4Address } | ForEach-Object { $_.IPAddress }) -join ', ')
+
+$router = $false
+foreach ($g in $gw) { if (Eco $g) { $router = $true } }
+if ($gw.Count) { Di ('Router (' + ($gw -join ', ') + ')') $router }
+$inet = (Tcp '1.1.1.1') -or (Tcp '8.8.8.8')
+Di 'Salida directa a Internet' $inet
+$dns = [bool](Resolve-DnsName 'www.microsoft.com' -Type A -DnsOnly)
+Di 'DNS' $dns
+$web = (Web) -match 'Microsoft Connect Test'
+Di 'Abrir una web' $web
+
+$k = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$proxy = $false
+if ($k.ProxyEnable -eq 1) { $proxy = $true; 'Proxy configurado: ' + $k.ProxyServer }
+if ($k.AutoConfigURL) { $proxy = $true; 'Proxy automatico: ' + $k.AutoConfigURL }
+if (-not $proxy) { 'Proxy: ninguno' }
+
+if ($web) { if ($proxy) { exit 15 } else { exit 0 } }
+if ($inet) { if ($dns) { exit 16 } else { exit 14 } }
+if ($router) { exit 13 }
+exit 12
+'@
+$guionDns = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $con = @(Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.IPv4DefaultGateway.NextHop -ne '0.0.0.0' })
+    if (-not $con.Count) { 'No hay ningun adaptador con conexion'; exit 1 }
+    foreach ($c in $con) {
+        $i = $c.InterfaceIndex
+        $c.InterfaceAlias + ', DNS anteriores: ' + ((Get-DnsClientServerAddress -InterfaceIndex $i | ForEach-Object { $_.ServerAddresses }) -join ', ')
+        Set-DnsClientServerAddress -InterfaceIndex $i -ResetServerAddresses
+        $v4 = @(#V4#); $v6 = @(#V6#)
+        if ($v4.Count) {
+            Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses $v4
+            try { Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses ($v4 + $v6) } catch { 'IPv6 sin cambiar' }
+        }
+        $c.InterfaceAlias + ', DNS nuevos: ' + ((Get-DnsClientServerAddress -InterfaceIndex $i | ForEach-Object { $_.ServerAddresses }) -join ', ')
+    }
+    Clear-DnsClientCache
+    exit 0
+} catch { 'Error: ' + $_.Exception.Message; exit 1 }
+'@
+$ps = "$sys\WindowsPowerShell\v1.0\powershell.exe"
+function ArgsPs([string]$guion) { '-NoProfile -ExecutionPolicy Bypass -Command "' + $guion + '"' }
+$ie = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$pasos = @(
+    @{ Id = 'disco';    Icono = 0xEDA2; Nombre = 'Revisar el disco'
+       Info = "Busca errores en $env:SystemDrive sin reiniciar el equipo."
+       Exe = "$sys\chkdsk.exe"; Args = "$env:SystemDrive /scan" }
+    @{ Id = 'dism';     Icono = 0xE90F; Nombre = 'Reparar Windows'
+       Info = 'Arregla los componentes dañados. Suele ser lo que más tarda.'
+       Exe = "$sys\Dism.exe";   Args = '/Online /Cleanup-Image /RestoreHealth' }
+    @{ Id = 'sfc';      Icono = 0xE8A5; Nombre = 'Comprobar los archivos del sistema'
+       Info = 'Cambia los archivos dañados por copias en buen estado.'
+       Exe = "$sys\sfc.exe";    Args = '/scannow' }
+    @{ Id = 'limpieza'; Icono = 0xE74D; Nombre = 'Liberar espacio'
+       Info = 'Borra componentes antiguos. Algunas actualizaciones ya no se podrán desinstalar.'
+       Exe = "$sys\Dism.exe";   Args = '/Online /Cleanup-Image /StartComponentCleanup' }
+    # Red: cada opcion tiene su boton y se ejecuta sola
+    @{ Id = 'conexion'; Icono = 0xE774; Nombre = 'Comprobar la conexión'; Opcional = $true; Boton = 'Comprobar'
+       Info = 'Busca en qué punto falla. No cambia nada en el equipo.'
+       Exe = $ps; Args = (ArgsPs $guionRed) }
+    @{ Id = 'dns';      Icono = 0xE72C; Nombre = 'Vaciar la caché de DNS'; Opcional = $true; Boton = 'Vaciar'
+       Info = 'Útil si alguna web no carga o ha cambiado de servidor. No corta la conexión.'
+       Falla = 'No se ha podido vaciar'; Consejo = 'Mira los detalles de la caché de DNS.'
+       Exe = "$sys\ipconfig.exe"; Args = '/flushdns' }
+    # Delicadas: dentro del desplegable y con confirmacion
+    @{ Id = 'arp';      Icono = 0xE72C; Nombre = 'Vaciar la caché ARP'; Opcional = $true; Delicada = $true; Boton = 'Vaciar'
+       Info = 'Olvida los equipos de la red local. Se vuelve a rellenar sola.'
+       Aviso = 'Puede haber un corte de unos segundos.'
+       Falla = 'No se ha podido vaciar'; Consejo = 'Mira los detalles de la caché ARP.'
+       Exe = "$sys\netsh.exe"; Args = 'interface ip delete arpcache' }
+    @{ Id = 'renovar';  Icono = 0xE895; Nombre = 'Renovar la IP'; Opcional = $true; Delicada = $true; Boton = 'Renovar'
+       Info = 'Pide otra vez la dirección al router. Corta la conexión un momento.'
+       Aviso = 'Se cortará la conexión y, si el router no responde, te quedarás sin red.'
+       Falla = 'Puede que no se haya renovado del todo'; Consejo = 'Pulsa Comprobar la conexión. Si tienes red, no hace falta nada más.'
+       Exe = "$sys\cmd.exe"; Args = '/d /s /c "ipconfig /release & ipconfig /renew"' }
+    @{ Id = 'servidores'; Icono = 0xE713; Nombre = 'Cambiar los servidores DNS'; Opcional = $true; Delicada = $true; Boton = 'Cambiar'
+       Info = 'Elige cuáles usar. Automático deja los que dé el router.'
+       Aviso = 'Se sustituirán los DNS actuales. En una red de empresa pueden dejar de funcionar los nombres internos y la VPN. Los DNS anteriores se guardarán en el registro.'
+       Falla = 'No se han podido cambiar'; Consejo = 'Mira en los detalles si se han cambiado los DNS. Con Automático vuelves a los del router.'
+       Exe = $ps; Args = '' }
+    @{ Id = 'proxy';    Icono = 0xE711; Nombre = 'Quitar el proxy'; Opcional = $true; Delicada = $true; Boton = 'Quitar'
+       Info = 'Útil si un programa dejó puesto un proxy que ya no existe.'
+       Aviso = 'En un equipo de empresa puedes quedarte sin Internet. Los datos del proxy actual se guardarán en el registro. Después, cierra y abre el navegador.'
+       Falla = 'No se ha podido quitar del todo'; Consejo = 'Revísalo en Configuración, Red e Internet, Proxy.'
+       Exe = "$sys\cmd.exe"
+       Args = "/d /s /c `"netsh winhttp show proxy & reg query `"$ie`" /v ProxyServer 2>nul & reg query `"$ie`" /v AutoConfigURL 2>nul & reg delete `"$ie`" /v AutoConfigURL /f >nul 2>&1 & netsh winhttp reset proxy && reg add `"$ie`" /v ProxyEnable /t REG_DWORD /d 0 /f`"" }
+    @{ Id = 'firewall'; Icono = 0xE72E; Nombre = 'Restablecer el firewall'; Opcional = $true; Delicada = $true; Boton = 'Restablecer'
+       Info = 'Deja el firewall de Windows como venía de fábrica.'
+       Aviso = 'Se borrarán todas las reglas que hayáis creado tú o tus programas. Antes se guardará una copia junto al registro. Si la copia falla, no se toca nada.'
+       Falla = 'No se ha podido restablecer'; Consejo = 'Mira los detalles del firewall.'
+       Exe = "$sys\cmd.exe"; Args = '' }
+    # Antes de restablecer se guarda ipconfig /all en el registro, por si habia una IP fija
+    @{ Id = 'red';      Icono = 0xE777; Nombre = 'Restablecer la red'; Opcional = $true; Delicada = $true; Reinicio = $true; Boton = 'Restablecer'
+       Info = 'Borra la IP fija y puede afectar a la VPN. Hay que reiniciar.'
+       Aviso = 'Se borrarán la IP y los DNS puestos a mano, y alguna VPN puede necesitar reinstalarse. La configuración actual se guardará en el registro.'
+       Falla = 'Puede que no se haya restablecido todo'; Consejo = 'Si la conexión sigue fallando después de reiniciar, mira los detalles de la red.'
+       Exe = "$sys\cmd.exe"; Args = '/d /s /c "ipconfig /all & netsh winsock reset && netsh int ip reset"' }
+    @{ Id = 'adaptadores'; Icono = 0xE74D; Nombre = 'Reinstalar los adaptadores de red'; Opcional = $true; Delicada = $true; Reinicio = $true; Boton = 'Reinstalar'
+       Info = 'Último recurso. Quita todos los adaptadores y Windows los instala de nuevo al reiniciar.'
+       Aviso = 'Te quedarás sin red hasta que reinicies. Se perderán la IP fija y los adaptadores virtuales (VPN, Hyper-V, VirtualBox...), y puede que tengas que volver a poner la clave del wifi. La configuración actual se guardará en el registro.'
+       Falla = 'Puede que no se haya completado'; Consejo = 'Reinicia y pulsa Comprobar la conexión.'
+       Exe = "$sys\cmd.exe"; Args = '/d /s /c "ipconfig /all & netcfg -d"' }
+)
+$principales = @($pasos | Where-Object { -not $_.Opcional })
+
+# chkdsk y DISM escriben en la pagina de codigos OEM; SFC, en UTF-16
+try { $oem = [Text.Encoding]::GetEncoding([int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage').OEMCP) }
+catch { $oem = [Text.Encoding]::GetEncoding(850) }
+
+$S = @{ Activo = $false; Parar = $false; Cola = $null; Paso = $null; Proc = $null; Tarea = $null
+        Dec = $null; Resto = ''; Salida = ''; DismMal = $false; Reiniciar = $false; Avisos = 0
+        Total = 0; Hechos = 0; Inicio = $null; Consejos = @(); Notas = @()
+        Buf = (New-Object byte[] 8192); Log = $null }
+
+# --- Registro: junto al script o, si no se puede escribir ahi, en TEMP ---
+$S.Log = Join-Path ([IO.Path]::GetDirectoryName($env:SCRIPT_BAT)) 'mantenimiento.log'
+try { [IO.File]::AppendAllText($S.Log, '') } catch { $S.Log = Join-Path $env:TEMP 'mantenimiento.log' }
+
+# --- Ventana ---
+$verde = '#107C10'; $rojo = '#C42B1C'; $ambar = '#9D5D00'; $gris = '#606060'; $azul = '#005FB8'
+
+$bloques = @{ normal = ''; red = ''; delicada = '' }; $num = 0
+foreach ($p in $pasos) {
+    if ($p.Opcional) {
+        $rotulo = $p.Nombre; $cursor = 'Arrow'
+        $lista = ''
+        if ($p.Id -eq 'servidores') {
+            $lista = '<ComboBox x:Name="Lista_servidores" SelectedIndex="0" FontSize="13" Margin="0,6,0,2" HorizontalAlignment="Left" MinWidth="210" AutomationProperties.Name="Servidores DNS"><ComboBoxItem Content="Automático (los del router)"/><ComboBoxItem Content="Cloudflare (1.1.1.1)"/><ComboBoxItem Content="Google (8.8.8.8)"/></ComboBox>'
+        }
+        $mando = "<Button x:Name=`"Hacer_$($p.Id)`" Tag=`"$($p.Id)`" Grid.Column=`"2`" Style=`"{StaticResource BotonBase}`" Content=`"$($p.Boton)`" FontSize=`"13`" Padding=`"12,6`" MinWidth=`"94`" VerticalAlignment=`"Center`"/>"
+        $grupo = if ($p.Delicada) { 'delicada' } else { 'red' }
+    } else {
+        $num++; $rotulo = "$num. $($p.Nombre)"; $cursor = 'Hand'; $lista = ''; $grupo = 'normal'
+        $mando = "<CheckBox x:Name=`"Check_$($p.Id)`" Grid.Column=`"2`" IsChecked=`"True`" VerticalAlignment=`"Center`" AutomationProperties.Name=`"$($p.Nombre)`"><CheckBox.LayoutTransform><ScaleTransform ScaleX=`"1.35`" ScaleY=`"1.35`"/></CheckBox.LayoutTransform></CheckBox>"
+    }
+    $bloques[$grupo] += @"
+<Border x:Name="Tarjeta_$($p.Id)" Tag="$($p.Id)" Background="White" BorderBrush="#E1E1E1" BorderThickness="1" CornerRadius="8" Padding="14,11" Margin="0,0,0,8" Cursor="$cursor">
+  <Grid>
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Border x:Name="Circulo_$($p.Id)" Width="40" Height="40" CornerRadius="20" Background="#E5F0FA" VerticalAlignment="Center">
+      <TextBlock x:Name="Icono_$($p.Id)" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="$azul" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <StackPanel Grid.Column="1" Margin="14,0,12,0" VerticalAlignment="Center">
+      <TextBlock Text="$rotulo" FontSize="15" FontWeight="SemiBold" Foreground="#1B1B1B" TextWrapping="Wrap"/>
+      <TextBlock Text="$($p.Info)" FontSize="12.5" Foreground="$gris" TextWrapping="Wrap" Margin="0,2,0,0"/>
+      $lista
+      <TextBlock x:Name="Estado_$($p.Id)" FontSize="12.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,0" Visibility="Collapsed"/>
+      <Button x:Name="Ver_$($p.Id)" Tag="$($p.Id)" Style="{StaticResource BotonPrincipal}" Content="Ver detalles" FontSize="13" Padding="14,6" Margin="0,8,0,2" HorizontalAlignment="Left" Visibility="Collapsed"/>
+    </StackPanel>
+    $mando
+  </Grid>
+</Border>
+"@
+}
+
+$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Mantenimiento de Windows" Width="600" Height="700" MinWidth="520" MinHeight="560"
+        WindowStartupLocation="CenterScreen" Background="#F3F3F3" FontFamily="Segoe UI" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="BotonBase" TargetType="Button">
+      <Setter Property="FontSize" Value="14"/>
+      <Setter Property="Padding" Value="18,9"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Background" Value="White"/>
+      <Setter Property="BorderBrush" Value="#C8C8C8"/>
+      <Setter Property="Foreground" Value="#1B1B1B"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Fondo" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Fondo" Property="Opacity" Value="0.85"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Fondo" Property="Opacity" Value="0.5"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="BotonPrincipal" TargetType="Button" BasedOn="{StaticResource BotonBase}">
+      <Setter Property="Background" Value="$azul"/>
+      <Setter Property="BorderBrush" Value="$azul"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="22,18,22,18">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <StackPanel Margin="0,0,0,14">
+      <TextBlock x:Name="Titulo" Text="Pon a punto tu equipo" FontSize="24" FontWeight="SemiBold" Foreground="#1B1B1B" TextWrapping="Wrap"/>
+      <TextBlock x:Name="Subtitulo" FontSize="13.5" Foreground="$gris" TextWrapping="Wrap" Margin="0,4,0,0"/>
+    </StackPanel>
+    <ScrollViewer x:Name="VistaPasos" Grid.Row="1" VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="0,0,6,0">
+        $($bloques.normal)
+        <TextBlock Text="Problemas de conexión" FontSize="15" FontWeight="SemiBold" Foreground="#1B1B1B" Margin="2,12,0,8"/>
+        $($bloques.red)
+        <Button x:Name="Delicadas" Style="{StaticResource BotonBase}" Content="Mostrar opciones delicadas" FontSize="13" Padding="14,7" Margin="0,2,0,10" HorizontalAlignment="Left"/>
+        <StackPanel x:Name="PanelDelicadas" Visibility="Collapsed">
+          <Border Background="#FFF4CE" BorderBrush="#E5C365" BorderThickness="1" CornerRadius="8" Padding="14,11" Margin="0,0,0,8">
+            <StackPanel>
+              <TextBlock Text="Cuidado: son opciones delicadas" FontSize="14" FontWeight="SemiBold" Foreground="#5C3B00"/>
+              <TextBlock Text="Pueden dejarte sin conexión o borrar configuración. Úsalas solo si lo anterior no lo ha arreglado, y nunca si estás conectado en remoto. En un equipo de empresa, consulta antes con informática." FontSize="12.5" Foreground="#5C3B00" TextWrapping="Wrap" Margin="0,3,0,0"/>
+            </StackPanel>
+          </Border>
+          $($bloques.delicada)
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+    <TextBox x:Name="Texto" Grid.Row="1" Visibility="Collapsed" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+             FontFamily="Consolas" FontSize="12.5" Background="White" BorderBrush="#E1E1E1" Padding="8"/>
+    <ProgressBar x:Name="Barra" Grid.Row="2" Height="8" Margin="0,12,0,0" Minimum="0" Maximum="100" Foreground="$azul" Background="#E1E1E1" BorderThickness="0" Visibility="Hidden"/>
+    <DockPanel Grid.Row="3" Margin="0,14,0,0" LastChildFill="False">
+      <Button x:Name="Iniciar" DockPanel.Dock="Left" Style="{StaticResource BotonPrincipal}" Content="Empezar" MinWidth="130" IsDefault="True"/>
+      <Button x:Name="Parar" DockPanel.Dock="Left" Style="{StaticResource BotonBase}" Content="Parar tras este paso" Visibility="Collapsed"/>
+      <Button x:Name="AbrirLog" DockPanel.Dock="Right" Style="{StaticResource BotonBase}" Content="Abrir registro" Margin="8,0,0,0" Visibility="Collapsed"/>
+      <Button x:Name="Detalles" DockPanel.Dock="Right" Style="{StaticResource BotonBase}" Content="Ver detalles"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"@
+
+$form = [Windows.Markup.XamlReader]::Parse($xaml)
+$titulo = $form.FindName('Titulo');  $subtitulo = $form.FindName('Subtitulo')
+$vista  = $form.FindName('VistaPasos'); $texto = $form.FindName('Texto'); $barra = $form.FindName('Barra')
+$bIniciar = $form.FindName('Iniciar'); $bParar = $form.FindName('Parar')
+$bDetalles = $form.FindName('Detalles'); $bLog = $form.FindName('AbrirLog')
+foreach ($p in $pasos) {
+    if ($p.Opcional) { $p.Hacer = $form.FindName("Hacer_$($p.Id)") } else { $p.Check = $form.FindName("Check_$($p.Id)") }
+    $p.Estado = $form.FindName("Estado_$($p.Id)")
+    $p.Circulo = $form.FindName("Circulo_$($p.Id)"); $p.Dibujo = $form.FindName("Icono_$($p.Id)")
+    $p.Tarjeta = $form.FindName("Tarjeta_$($p.Id)"); $p.Ver = $form.FindName("Ver_$($p.Id)"); $p.Pos = 0
+    $p.Dibujo.Text = [string][char]$p.Icono
+}
+$panelDelicadas = $form.FindName('PanelDelicadas'); $bDelicadas = $form.FindName('Delicadas')
+$subtitulo.Text = 'Lo recomendado es dejar marcados los pasos del 1 al 4: se hacen en ese orden. Puede tardar bastante, pero puedes seguir usando el equipo.'
+
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(100)
+
+# --- Funciones ---
+function Escribir([string]$t) {
+    $texto.AppendText("$t`r`n"); $texto.ScrollToEnd()
+    try { [IO.File]::AppendAllText($S.Log, "$t`r`n") } catch { }
+}
+function Estado($p, [string]$t, $color, [int]$icono = 0) {
+    # Sin icono, la tarjeta conserva el suyo; con icono, el circulo pasa al color del resultado
+    $p.Estado.Text = $t; $p.Estado.Foreground = $color
+    $p.Ver.Visibility = 'Collapsed'
+    $p.Estado.Visibility = if ($t) { 'Visible' } else { 'Collapsed' }
+    if ($icono) {
+        $p.Dibujo.Text = [string][char]$icono; $p.Dibujo.Foreground = 'White'; $p.Circulo.Background = $color
+    } else {
+        $p.Dibujo.Text = [string][char]$p.Icono; $p.Dibujo.Foreground = $azul; $p.Circulo.Background = '#E5F0FA'
+    }
+}
+$bien = 0xE73E; $mal = 0xE711; $ojo = 0xE7BA; $salto = 0xE738   # tic, aspa, aviso, guion
+
+function Avance([int]$v) { $barra.Value = [Math]::Min(100, 100 * ($S.Hechos + $v / 100) / $S.Total) }
+function Tiempo {
+    $t = [DateTime]::Now - $S.Inicio
+    $subtitulo.Text = "Paso $($S.Hechos + 1) de $($S.Total). Lleva $([Math]::Floor($t.TotalMinutes)) min $($t.Seconds) s. Es normal que a ratos parezca parado."
+}
+
+function Procesar([string]$t) {
+    # Las lineas con porcentaje mueven la barra; el resto va a los detalles y al registro
+    $partes = ($S.Resto + $t) -split "[\r\n]+"
+    $S.Resto = $partes[-1]
+    foreach ($linea in $partes) {
+        $m = [regex]::Matches($linea, '(\d{1,3})(?:[.,]\d+)?\s?%(?!\d)')
+        if ($m.Count) {
+            $v = [Math]::Min(100, [int]$m[$m.Count - 1].Groups[1].Value)
+            Avance $v
+            Estado $S.Paso "En marcha: $v %" $azul
+        }
+    }
+    for ($i = 0; $i -lt $partes.Count - 1; $i++) { Volcar $partes[$i] }
+}
+function Volcar([string]$linea) {
+    if ($linea.Trim() -and $linea -notmatch '\d\s?%(?!\d)') {
+        $S.Salida += " $linea"
+        Escribir $linea.TrimEnd()
+    }
+}
+
+function Siguiente {
+    while ($true) {
+        if ($S.Cola.Count -eq 0) { Terminar; return }
+        $p = $S.Cola.Dequeue()
+        if ($S.Parar) { Estado $p 'No se ha hecho' $gris $salto; continue }
+        if ($p.Id -eq 'limpieza' -and $S.DismMal) {
+            Estado $p 'No se ha hecho porque no ha terminado la reparación de Windows' $gris $salto
+            Escribir "`r`n--- $($p.Nombre): omitido porque DISM ha fallado ---"
+            $S.Hechos++
+            continue
+        }
+        $S.Paso = $p; $S.Dec = $null; $S.Resto = ''; $S.Salida = ''
+        $titulo.Text = "$($p.Nombre)..."
+        Estado $p 'En marcha...' $azul
+        $p.Tarjeta.BorderBrush = $azul
+        $p.Tarjeta.BringIntoView()
+        Avance 0; Tiempo
+        $p.Pos = $texto.Text.Length
+        Escribir "`r`n--- $($p.Nombre) ---"
+        Preparar $p
+        if ($p.Exe -ne $ps) { Escribir "> $([IO.Path]::GetFileName($p.Exe)) $($p.Args)" }
+        try {
+            $i = New-Object Diagnostics.ProcessStartInfo($p.Exe, $p.Args)
+            $i.UseShellExecute = $false; $i.CreateNoWindow = $true; $i.RedirectStandardOutput = $true
+            $S.Proc = [Diagnostics.Process]::Start($i)
+            $S.Tarea = $S.Proc.StandardOutput.BaseStream.ReadAsync($S.Buf, 0, $S.Buf.Length)
+            $timer.Start()
+            return
+        } catch {
+            Escribir "No se ha podido ejecutar: $($_.Exception.Message)"
+            Problema $p 'No se ha podido ejecutar' $rojo $mal 'Mira los detalles para ver por qué no ha arrancado algún paso.'
+            if ($p.Id -eq 'dism') { $S.DismMal = $true }
+            $p.Tarjeta.BorderBrush = '#E1E1E1'
+            $S.Hechos++
+        }
+    }
+}
+
+function Preparar($p) {
+    # Ordenes que dependen del momento o de lo elegido en la ventana
+    if ($p.Id -eq 'firewall') {
+        $copia = Join-Path ([IO.Path]::GetDirectoryName($S.Log)) "firewall_$(Get-Date -Format 'yyyyMMdd_HHmmss').wfw"
+        $p.Args = "/d /s /c `"netsh advfirewall export `"$copia`" && netsh advfirewall reset`""
+        Escribir "Copia de las reglas: $copia"
+    }
+    if ($p.Id -eq 'servidores') {
+        $v4 = ''; $v6 = ''
+        switch ([int]$form.FindName('Lista_servidores').SelectedIndex) {
+            1 { $v4 = "'1.1.1.1','1.0.0.1'"; $v6 = "'2606:4700:4700::1111','2606:4700:4700::1001'" }
+            2 { $v4 = "'8.8.8.8','8.8.4.4'"; $v6 = "'2001:4860:4860::8888','2001:4860:4860::8844'" }
+        }
+        $p.Args = ArgsPs ($guionDns.Replace('#V4#', $v4).Replace('#V6#', $v6))
+    }
+}
+
+function Problema($p, [string]$t, $color, [int]$icono, [string]$consejo) {
+    Estado $p $t $color $icono
+    $p.Ver.Visibility = 'Visible'
+    $S.Avisos++; $S.Consejos += $consejo
+    Escribir $consejo
+}
+
+function Evaluar($p, [int]$rc) {
+    $txt = $S.Salida -replace '\s+', ' '
+    Escribir "Código de salida: $rc"
+    if ($p.Id -eq 'sfc') {
+        # El codigo de salida de SFC no es fiable: se mira su mensaje (espanol o ingles)
+        if     ($txt -match 'no (ha )?(encontr|detect)\S* .{0,20}infracci|did not find any integrity') { Estado $p 'Todo bien' $verde $bien }
+        elseif ($txt -match 'pendiente.{0,60}reinici|repair pending') {
+            Problema $p 'Windows tiene una reparación pendiente' $ambar $ojo 'Reinicia el equipo y vuelve a comprobar los archivos del sistema.' }
+        elseif ($txt -match 'no pudo|no puede|unable to fix|could not') {
+            Problema $p 'Hay archivos que no se han podido reparar' $rojo $mal 'Reinicia el equipo y vuelve a comprobar los archivos del sistema.' }
+        elseif ($txt -match 'repar. correctamente|successfully repaired') { Estado $p 'Había archivos dañados y se han reparado' $verde $bien }
+        else {
+            # Mensaje no reconocido: se ensena tal cual en la tarjeta
+            $msj = $txt.Trim()
+            if ($msj.Length -gt 220) { $msj = '...' + $msj.Substring($msj.Length - 220) }
+            if (-not $msj) { $msj = "SFC no ha devuelto ningún mensaje (código $rc)" }
+            Problema $p "Windows dice: $msj" $ambar $ojo 'Lee el mensaje de la comprobación de archivos.'
+        }
+    }
+    elseif ($p.Id -eq 'conexion') {
+        switch ($rc) {
+            0  { Estado $p 'La conexión funciona bien' $verde $bien }
+            10 { Problema $p 'No hay ningún adaptador conectado' $rojo $mal 'Conecta el cable o el wifi y comprueba que no está el modo avión.' }
+            11 { Problema $p 'El router no te ha dado una IP' $rojo $mal 'Reinicia el router. Si sigue igual, prueba Renovar la IP en las opciones delicadas.' }
+            12 { Problema $p 'No se llega ni al router' $rojo $mal 'Revisa el cable, el wifi y el router antes de tocar Windows.' }
+            13 { Problema $p 'El router responde, pero no hay Internet' $rojo $mal 'Lo más probable es que el fallo sea del router o de tu operador. Reinicia el router.' }
+            14 { Problema $p 'Hay Internet, pero falla el DNS' $ambar $ojo 'Prueba Vaciar la caché de DNS. Si sigue igual, cambia los servidores DNS en las opciones delicadas.' }
+            15 { Estado $p 'Funciona, y hay un proxy configurado' $verde $bien; $S.Notas += 'Si el proxy no te suena, míralo en los detalles. En un equipo de empresa es normal.' }
+            16 { Problema $p 'Hay Internet, pero las webs no abren' $ambar $ojo 'Puede ser un proxy, un antivirus o un wifi que pide iniciar sesión. Mira los detalles.' }
+            default { Problema $p "No se ha podido comprobar (código $rc)" $ambar $ojo 'Mira los detalles de la conexión.' }
+        }
+    }
+    elseif ($p.Opcional) {
+        # netsh puede devolver error por una sola clave protegida aunque el resto se restablezca
+        if ($p.Reinicio) { $S.Reiniciar = $true }
+        if ($rc -ne 0) { Problema $p $p.Falla $ambar $ojo $p.Consejo }
+        elseif ($p.Reinicio) { Estado $p 'Hecho. Falta reiniciar' $verde $bien }
+        else { Estado $p 'Hecho' $verde $bien }
+    }
+    elseif ($rc -eq 0) { Estado $p 'Todo bien' $verde $bien }
+    elseif ($rc -eq 3010) { Estado $p 'Hecho. Falta reiniciar' $verde $bien; $S.Reiniciar = $true }
+    elseif ($rc -eq -2146498554) {
+        # 0x800f0806: Windows tiene operaciones pendientes
+        if ($p.Id -eq 'dism') { $S.DismMal = $true }
+        Problema $p 'Falta reiniciar para poder hacerlo' $ambar $ojo 'Usa Reiniciar (no Apagar) y repite los pasos que han quedado pendientes.'
+    }
+    elseif ($p.Id -eq 'disco') {
+        Problema $p "El disco necesita atención (código $rc)" $ambar $ojo "Mira los detalles. Si hay errores en el disco, ejecuta como administrador: chkdsk $env:SystemDrive /spotfix"
+    }
+    elseif ($p.Id -eq 'dism') {
+        $S.DismMal = $true
+        Problema $p "No se ha podido reparar (código $rc)" $rojo $mal 'Comprueba que tienes Internet y vuelve a intentar Reparar Windows.'
+        Escribir "Detalle en $env:SystemRoot\Logs\DISM\dism.log"
+    }
+    else {
+        Problema $p "No se ha podido limpiar (código $rc)" $rojo $mal 'Reinicia el equipo y vuelve a intentar Liberar espacio.'
+        Escribir "Detalle en $env:SystemRoot\Logs\DISM\dism.log"
+    }
+}
+
+function Bloquear([bool]$si) {
+    foreach ($p in $pasos) { if ($p.Opcional) { $p.Hacer.IsEnabled = -not $si } else { $p.Check.IsEnabled = -not $si } }
+}
+function Resaltar([bool]$si) {
+    # Con avisos, el boton azul de abajo pasa a ser Ver detalles
+    $bDetalles.Style = $form.FindResource($(if ($si) { 'BotonPrincipal' } else { 'BotonBase' }))
+    $bIniciar.Style  = $form.FindResource($(if ($si) { 'BotonBase' } else { 'BotonPrincipal' }))
+}
+function VerDetalles([bool]$ver, [int]$pos = -1) {
+    $texto.Visibility = if ($ver) { 'Visible' } else { 'Collapsed' }
+    $vista.Visibility = if ($ver) { 'Collapsed' } else { 'Visible' }
+    $bLog.Visibility = if ($ver) { 'Visible' } else { 'Collapsed' }
+    $bDetalles.Content = if ($ver) { 'Volver' } else { 'Ver detalles' }
+    if ($ver -and $pos -ge 0) {
+        # Ir directamente a la salida de ese paso
+        $texto.UpdateLayout()
+        $n = $texto.GetLineIndexFromCharacterIndex($pos)
+        if ($n -ge 0) { $texto.ScrollToEnd(); $texto.ScrollToLine($n) }
+    }
+}
+
+function Terminar {
+    $S.Activo = $false; $S.Paso = $null
+    $bIniciar.Visibility = 'Visible'; $bParar.Visibility = 'Collapsed'
+    Bloquear $false
+    $frases = @(@($S.Consejos) + @($S.Notas) | Select-Object -Unique)
+    if ($S.Parar) { $titulo.Text = 'Detenido' }
+    elseif ($S.Avisos) { $titulo.Text = 'Terminado, pero hay algo que revisar' }
+    else { $titulo.Text = 'Todo listo' }
+    if (-not $S.Parar) { $barra.Value = 100 }
+    if ($S.Avisos) { Resaltar $true }
+    if ($S.Reiniciar) { $frases += 'Reinicia el equipo para terminar.' }
+    if ($frases.Count -eq 0) {
+        $frases = if ($S.Parar) { @('Los pasos que faltaban no se han hecho.') } else { @('No hace falta que hagas nada más.') }
+    }
+    $subtitulo.Text = $frases -join ' '
+    Escribir "`r`n$($titulo.Text). $($subtitulo.Text)"
+}
+
+# --- Eventos ---
+$timer.Add_Tick({
+    $timer.Stop()
+    try {
+        Tiempo
+        while ($S.Tarea.IsCompleted) {
+            $n = $S.Tarea.Result
+            if ($n -eq 0) {
+                $S.Proc.WaitForExit()
+                $rc = $S.Proc.ExitCode; $S.Proc.Dispose(); $S.Proc = $null
+                Volcar $S.Resto
+                $S.Paso.Tarjeta.BorderBrush = '#E1E1E1'
+                Evaluar $S.Paso $rc
+                $S.Hechos++
+                Siguiente
+                return
+            }
+            if (-not $S.Dec) {
+                $utf16 = [Array]::IndexOf($S.Buf, [byte]0, 0, $n) -ge 0
+                $S.Dec = if ($utf16) { [Text.Encoding]::Unicode.GetDecoder() } else { $oem.GetDecoder() }
+            }
+            $car = New-Object char[] ($n + 2)
+            $k = $S.Dec.GetChars($S.Buf, 0, $n, $car, 0)
+            Procesar (New-Object string($car, 0, $k))
+            $S.Tarea = $S.Proc.StandardOutput.BaseStream.ReadAsync($S.Buf, 0, $S.Buf.Length)
+        }
+        $timer.Start()
+    } catch {
+        Escribir "Error interno: $($_.Exception.Message)"
+        if ($S.Paso) { Estado $S.Paso 'Error interno' $rojo $mal }
+        $S.Parar = $true; $S.Consejos += 'Ha fallado el propio programa. Mira los detalles.'
+        Terminar
+    }
+})
+
+# Se puede pulsar en cualquier parte de la tarjeta para marcarla
+foreach ($p in $principales) {
+    $p.Tarjeta.Add_MouseLeftButtonUp({
+        param($o, $e)
+        if (-not $S.Activo) { $c = $form.FindName("Check_$($o.Tag)"); $c.IsChecked = -not $c.IsChecked }
+    })
+}
+
+function Empezar($elegidos) {
+    $S.Cola = New-Object Collections.Queue
+    Bloquear $true
+    foreach ($p in $elegidos) { $S.Cola.Enqueue($p); Estado $p 'En espera' $gris }
+    $S.Activo = $true; $S.Parar = $false; $S.DismMal = $false; $S.Reiniciar = $false; $S.Avisos = 0
+    $S.Total = @($elegidos).Count; $S.Hechos = 0; $S.Inicio = [DateTime]::Now; $S.Consejos = @(); $S.Notas = @()
+    $barra.Visibility = 'Visible'
+    $bIniciar.Visibility = 'Collapsed'
+    $bParar.Visibility = if ($S.Total -gt 1) { 'Visible' } else { 'Collapsed' }
+    $bParar.IsEnabled = $true; $bParar.Content = 'Parar tras este paso'
+    Resaltar $false
+    Escribir "`r`n==== $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') - $env:COMPUTERNAME ===="
+    Siguiente
+}
+
+$bIniciar.Add_Click({
+    $elegidos = @($principales | Where-Object { $_.Check.IsChecked })
+    if ($elegidos.Count -eq 0) {
+        [void][Windows.MessageBox]::Show('Marca al menos una tarea para empezar.', $form.Title, 'OK', 'Information'); return
+    }
+    foreach ($p in $principales) { Estado $p '' $gris }
+    Empezar $elegidos
+})
+foreach ($p in ($pasos | Where-Object { $_.Opcional })) {
+    $p.Hacer.Add_Click({
+        param($o, $e)
+        if ($S.Activo) { return }
+        $q = $pasos | Where-Object { $_.Id -eq $o.Tag }
+        if ($q.Delicada) {
+            $r = [Windows.MessageBox]::Show("Opción delicada: $($q.Nombre)`n`n$($q.Aviso)`n`nNo sigas si estás conectado en remoto.`n`n¿Quieres continuar?", $form.Title, 'YesNo', 'Warning', 'No')
+            if ("$r" -ne 'Yes') { return }
+        }
+        Empezar @($q)
+    })
+}
+$bDelicadas.Add_Click({
+    $ver = "$($panelDelicadas.Visibility)" -ne 'Visible'
+    $panelDelicadas.Visibility = if ($ver) { 'Visible' } else { 'Collapsed' }
+    $bDelicadas.Content = if ($ver) { 'Ocultar opciones delicadas' } else { 'Mostrar opciones delicadas' }
+    if ($ver) { $panelDelicadas.UpdateLayout(); $bDelicadas.BringIntoView() }
+})
+$bParar.Add_Click({ $S.Parar = $true; $bParar.IsEnabled = $false; $bParar.Content = 'Terminando este paso...' })
+$bDetalles.Add_Click({ VerDetalles ("$($texto.Visibility)" -ne 'Visible') })
+foreach ($p in $pasos) {
+    $p.Ver.Add_Click({
+        param($o, $e)
+        $q = $pasos | Where-Object { $_.Id -eq $o.Tag }
+        VerDetalles $true $q.Pos
+    })
+}
+$bLog.Add_Click({ Start-Process notepad.exe -ArgumentList "`"$($S.Log)`"" })
+
+$form.Add_Closing({
+    param($o, $e)
+    if ($S.Activo) {
+        $r = [Windows.MessageBox]::Show("Todavía hay una tarea en marcha y puede quedar a medias.`n`n¿Quieres cerrar de todas formas?", $form.Title, 'YesNo', 'Warning', 'No')
+        if ("$r" -ne 'Yes') { $e.Cancel = $true }
+    }
+})
+
+[void]$form.ShowDialog()
