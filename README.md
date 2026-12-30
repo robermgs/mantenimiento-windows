@@ -31,7 +31,7 @@ Al terminar, cada paso queda en verde, ámbar o rojo. Si algo necesita atención
 
 ## Requisitos
 
-- Windows 11 o Windows 10. Probado en Windows 11 24H2. En Windows 10 está sin probar.
+- Windows 11 o Windows 10.
 - Permisos de administrador.
 - Conexión a Internet para el paso 2, porque DISM suele descargar los archivos de Windows Update.
 
