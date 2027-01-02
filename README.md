@@ -12,7 +12,7 @@ Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vien
 ![Un solo archivo .bat](https://img.shields.io/badge/un%20solo%20archivo-.bat-00A6D6?style=for-the-badge)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-107C10?style=for-the-badge)](LICENSE)
 
-**[⬇️ Ir a la descarga](script_mantenimiento_robermgs_gui.bat)** · [Cómo se usa](#cómo-se-usa) · [Mantenimiento](#mantenimiento) · [Programas](#programas) · [Problemas de conexión](#problemas-de-conexión) · [Opciones delicadas](#opciones-delicadas) · [Antes de usarlo](#antes-de-usarlo)
+**[⬇️ Descargar la última versión](https://github.com/robermgs/mantenimiento-windows/releases/latest/download/script_mantenimiento_robermgs_gui.bat)** · [Cómo se usa](#cómo-se-usa) · [Mantenimiento](#mantenimiento) · [Programas](#programas) · [Problemas de conexión](#problemas-de-conexión) · [Opciones delicadas](#opciones-delicadas) · [Antes de usarlo](#antes-de-usarlo)
 
 ## ¿Qué te pasa?
 
@@ -29,7 +29,7 @@ Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vien
 
 ## Cómo se usa
 
-1. Abre [`script_mantenimiento_robermgs_gui.bat`](script_mantenimiento_robermgs_gui.bat) y pulsa **Download raw file**, arriba a la derecha.
+1. Descarga [la última versión](https://github.com/robermgs/mantenimiento-windows/releases/latest/download/script_mantenimiento_robermgs_gui.bat). Si quieres revisar antes el código, está en [`script_mantenimiento_robermgs_gui.bat`](script_mantenimiento_robermgs_gui.bat).
 2. Ábrelo con doble clic y acepta el permiso de administrador.
 3. Pulsa **Empezar** para hacer el mantenimiento o usa los botones de programas y de conexión.
 
