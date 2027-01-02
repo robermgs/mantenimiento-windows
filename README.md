@@ -74,6 +74,8 @@ Usa `winget`, el gestor de paquetes de Microsoft.
 - **Acepta las licencias** de los programas marcados sin mostrarlas.
 - **No siempre sabe qué está abierto.** Busca los procesos por la carpeta de instalación. Si Windows no la tiene registrada, no avisará, pero el instalador puede cerrar el programa igualmente.
 - **Algunos programas no se pueden actualizar como administrador.** Saldrán como fallo y tendrás que actualizarlos desde el propio programa.
+- **Con OBS Studio cierra también los programas que usen sus archivos**, por ejemplo los que tengan cargada su cámara virtual. Salen en la lista antes de continuar.
+- **Si un programa no se actualiza, te dice el motivo:** lo usa otro programa, cambia de instalador, la versión nueva no es para tu equipo...
 - **No vuelve a abrir** lo que ha cerrado.
 
 Para que no toque nunca un programa concreto, fíjalo antes:

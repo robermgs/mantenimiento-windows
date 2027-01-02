@@ -109,15 +109,20 @@ function Carpetas($nombre) {
     foreach ($k in $instalados) {
         $d = $k.DisplayName.Trim()
         if (-not ($d -eq $corto -or $d -match $patron -or ($cortado -and $d.StartsWith($corto)))) { continue }
-        $c = ([string]$k.InstallLocation).Trim().Trim([char]34)
-        if (-not $c) {
+        $cand = @(([string]$k.InstallLocation).Trim().Trim([char]34))
+        if (-not $cand[0]) {
+            # Sin carpeta registrada: la del icono y la del desinstalador
+            $cand = @()
             $icono = (([string]$k.DisplayIcon) -replace ',\s*-?\d+\s*$', '').Trim().Trim([char]34)
-            if ($icono -match '\.exe$') { $c = Split-Path $icono }
+            if ($icono -match '\.exe$') { $cand += Split-Path $icono }
+            if (([string]$k.UninstallString) -match '^\x22?([A-Za-z]:\\[^\x22]+?\.exe)') { $cand += Split-Path $Matches[1] }
         }
-        $c = $c.TrimEnd([char]92)
-        if ($c -notmatch '^[A-Za-z]:\\.+' -or $vetadas -contains $c) { continue }
-        if (($c + [char]92).StartsWith($env:SystemRoot + [char]92, 'OrdinalIgnoreCase') -or $c -match '\\(Package Cache|Common Files)(\\|$)') { continue }
-        $res += $c
+        foreach ($c in $cand) {
+            $c = ([string]$c).TrimEnd([char]92)
+            if ($c -notmatch '^[A-Za-z]:\\.+' -or $vetadas -contains $c) { continue }
+            if (($c + [char]92).StartsWith($env:SystemRoot + [char]92, 'OrdinalIgnoreCase') -or $c -match '\\(Package Cache|Common Files|InstallShield Installation Information)(\\|$)') { continue }
+            $res += $c
+        }
     }
     @($res | Select-Object -Unique)
 }
@@ -127,6 +132,29 @@ function Abiertos($carpetas) {
         if ($q.SessionId -ne $sesion -or $mios -contains $q.Id -or -not $q.Path) { continue }
         foreach ($c in $carpetas) { if ($q.Path.StartsWith($c + [char]92, 'OrdinalIgnoreCase')) { $q; break } }
     }
+}
+function Usan($carpetas) {
+    # Procesos que tienen cargado algun archivo de estas carpetas
+    foreach ($q in Get-Process) {
+        if ($mios -contains $q.Id) { continue }
+        foreach ($m in $q.Modules) {
+            $hay = $false
+            foreach ($c in $carpetas) { if (([string]$m.FileName).StartsWith($c + [char]92, 'OrdinalIgnoreCase')) { $hay = $true; break } }
+            if ($hay) { $q; break }
+        }
+    }
+}
+# En estos programas se cierra tambien todo lo que use sus archivos. OBS: camara virtual y captura de juegos
+$aFondo = @{ 'OBSProject.OBSStudio' = @((Join-Path $env:ProgramData 'obs-studio-hook')) }
+function PorCerrar($carpetas, $id) {
+    $lista = @(Abiertos $carpetas)
+    if ($aFondo.ContainsKey([string]$id)) {
+        # De cada programa que los usa, todos sus procesos. Nunca los de Windows ni los servicios
+        $rutas = @(Usan (@($carpetas) + $aFondo[$id]) | ForEach-Object { $_.Path } | Where-Object { $_ -and -not $_.StartsWith($env:SystemRoot + [char]92, 'OrdinalIgnoreCase') } | Select-Object -Unique)
+        $ya = @($lista | ForEach-Object { $_.Id })
+        $lista += @(Get-Process | Where-Object { $_.Path -and $rutas -contains $_.Path -and $_.SessionId -eq $sesion -and $mios -notcontains $_.Id -and $ya -notcontains $_.Id })
+    }
+    $lista
 }
 '@
 $guionBuscar = $guionComun + @'
@@ -155,7 +183,7 @@ for ($i = $n + 1; $i -lt $lineas.Count; $i++) {
     # La primera linea que no es de la tabla la termina
     if (-not $id -or $id -match '\s' -or $nueva -notmatch '\d' -or $l[$col[1] - 1] -ne ' ') { break }
     $nombre = Trozo $l 0
-    $procs = @(Abiertos (Carpetas $nombre) | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    $procs = @(PorCerrar (Carpetas $nombre) $id | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
     $apps += @{ id = $id; nombre = $nombre; actual = (Trozo $l 2); nueva = $nueva; procs = $procs }
     Di ($nombre + ': ' + (Trozo $l 2) + ' -> ' + $nueva + $(if ($procs.Count) { ' (abierto: ' + ($procs -join ', ') + ')' }))
 }
@@ -166,20 +194,22 @@ exit 0
 $guionActualizar = $guionComun + @'
 
 $datos = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('#DATOS#')) | ConvertFrom-Json
-function Cerrar($carpetas) {
+function Cerrar($carpetas, $id) {
     # Con ventana se pide que cierre, para que pueda preguntar si guardar. Sin ventana se termina
+    $limite = (Get-Date).AddSeconds(30)
     for ($t = 0; $t -lt 30; $t++) {
-        $con = @(Abiertos $carpetas | Where-Object { $_.MainWindowHandle -ne 0 })
+        $con = @(PorCerrar $carpetas $id | Where-Object { $_.MainWindowHandle -ne 0 })
         if (-not $con.Count) { break }
         foreach ($q in $con) { [void]$q.CloseMainWindow() }
+        if ((Get-Date) -gt $limite) { break }
         Start-Sleep -Seconds 1
     }
     if ($con.Count) { return $false }
-    Abiertos $carpetas | Stop-Process -Force
+    PorCerrar $carpetas $id | Stop-Process -Force
     Start-Sleep -Milliseconds 700
-    return (@(Abiertos $carpetas).Count -eq 0)
+    return (@(PorCerrar $carpetas $id).Count -eq 0)
 }
-$bien = 0; $mal = @(); $sin = 0; $reinicio = $false; $k = 0
+$bien = 0; $mal = @(); $consejos = @(); $sin = 0; $reinicio = $false; $k = 0
 $total = @($datos.apps).Count
 foreach ($a in $datos.apps) {
     if (Test-Path -LiteralPath $datos.parar) { $sin = $total - $k; break }
@@ -189,24 +219,30 @@ foreach ($a in $datos.apps) {
     Di ''
     Di ('* ' + $a.nombre)
     $carpetas = @(Carpetas $a.nombre)
-    $antes = @(Abiertos $carpetas | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    $antes = @(PorCerrar $carpetas $a.id | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
     if ($antes.Count) {
         Di ('Cerrando: ' + ($antes -join ', '))
-        if (-not (Cerrar $carpetas)) { Di 'No se ha cerrado. Se deja sin actualizar.'; $mal += ($a.nombre + ' (sigue abierto)'); continue }
+        if (-not (Cerrar $carpetas $a.id)) { Di 'No se ha cerrado. Se deja sin actualizar.'; $mal += ($a.nombre + ' (sigue abierto)'); $consejos += 'Cierra los programas que se indican o reinicia, y repite.'; continue }
     }
     # Un id cortado por winget se busca por su comienzo; si hay dudas, winget no instala nada
     $quien = @('--id', $a.id, '--exact')
     if ($a.id.EndsWith([string][char]0x2026)) { $quien = @('--id', $a.id.TrimEnd([char]0x2026)) }
+    $dicho = ''
     & $w upgrade $quien --silent --accept-source-agreements --accept-package-agreements --disable-interactivity |
-        Where-Object { $_ -match '[A-Za-z]{3}' -and $_ -notmatch '[\u2580-\u259F%]' } | ForEach-Object { Di $_ }
+        ForEach-Object { $dicho += ' ' + $_; $_ } | Where-Object { $_ -match '[A-Za-z]{3}' -and $_ -notmatch '[\u2580-\u259F%]' } | ForEach-Object { Di $_ }
     $rc = $LASTEXITCODE; $h = '{0:X8}' -f $rc
-    if ($rc -eq 0 -or $h -eq '8A15002B') { $bien++; Di 'Hecho'; continue }
+    # A veces winget pide reiniciar y aun asi devuelve 0
+    $pide = $dicho -match 'Restart your PC|Reinici\S* (el|tu|su) (equipo|PC)'
+    if ($rc -eq 0 -and $pide) { $bien++; $reinicio = $true; Di 'Hecho, falta reiniciar'; continue }
+    if ($rc -eq 0) { $bien++; Di 'Hecho'; continue }
     if ($h -eq '8A150109' -or $rc -eq 3010) { $bien++; $reinicio = $true; Di 'Hecho, falta reiniciar'; continue }
     $motivo = switch ($h) {
         '8A150056' { 'no admite actualizarse como administrador, hazlo desde el propio programa' }
         '8A150101' { 'sigue abierto' }
         '8A150103' { 'sigue abierto' }
         '8A150111' { 'lo usa otro programa' }
+        '8A15002B' { 'winget dice que la versión nueva no es para este equipo' }
+        '8A15008E' { 'hay que desinstalarlo e instalar la versión nueva a mano' }
         '8A150102' { 'hay otra instalación en marcha' }
         '8A150105' { 'no queda espacio en el disco' }
         '8A150107' { 'no hay Internet' }
@@ -215,9 +251,19 @@ foreach ($a in $datos.apps) {
         '8A15010F' { 'lo bloquea tu organización' }
         default { 'error 0x' + $h }
     }
+    if ($h -in '8A150101', '8A150103', '8A150111') {
+        $quienes = @(Usan $carpetas | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+        if ($quienes.Count) { $motivo = 'lo usa ' + ($quienes -join ', ') }
+        $consejos += 'Cierra los programas que se indican o reinicia, y repite.'
+    }
+    elseif ($h -eq '8A15008E') { $consejos += 'Los que cambian de instalador hay que desinstalarlos e instalarlos de nuevo. Haz antes copia de su configuración.' }
+    elseif ($h -eq '8A15002B') { $consejos += 'Si la versión nueva no es para este equipo, no tienes que hacer nada.' }
+    elseif ($h -eq '8A150056') { $consejos += 'Los que no admiten administrador se actualizan desde el propio programa.' }
+    elseif ($dicho -match 'exit code: (\d+)') { $motivo = 'su instalador ha fallado con el código ' + $Matches[1]; $consejos += 'Si falla un instalador, reinicia y repite. Si sigue igual, mira su registro en los detalles.' }
+    else { $consejos += 'Mira en los detalles por qué han fallado.' }
     Di ('No se ha actualizado: ' + $motivo); $mal += ($a.nombre + ' (' + $motivo + ')')
 }
-Di ('@@RES ' + (Empaquetar @{ bien = $bien; mal = $mal; sin = $sin; total = $total; reinicio = $reinicio }))
+Di ('@@RES ' + (Empaquetar @{ bien = $bien; mal = $mal; consejos = @($consejos | Select-Object -Unique); sin = $sin; total = $total; reinicio = $reinicio }))
 exit 0
 '@
 $ps = "$sys\WindowsPowerShell\v1.0\powershell.exe"
@@ -611,7 +657,8 @@ function Evaluar($p, [int]$rc) {
             if ($res.reinicio) { $S.Reiniciar = $true }
             $fallos = @($res.mal | Where-Object { $_ })
             if ($fallos.Count) {
-                Problema $p "Actualizados $($res.bien) de $($res.total). Sin actualizar: $($fallos -join ', ')" $ambar $ojo 'Cierra los programas que hayan quedado abiertos y repite, o actualízalos desde el propio programa.'
+                Problema $p "Actualizados $($res.bien) de $($res.total). Sin actualizar: $($fallos -join ', ')" $ambar $ojo (@($res.consejos) -join ' ')
+                Escribir "Sin actualizar: $($fallos -join ', ')"
             }
             elseif ($res.sin) { Estado $p "Actualizados $($res.bien) de $($res.total). El resto no se ha tocado" $gris $salto }
             else { Estado $p "Programas actualizados: $($res.bien)" $verde $bien }
@@ -732,7 +779,7 @@ function ElegirApps($lista) {
     <Border Background="#FFF4CE" BorderBrush="#E5C365" BorderThickness="1" CornerRadius="8" Padding="14,11" Margin="0,0,0,12">
       <StackPanel>
         <TextBlock Text="Guarda todo tu trabajo antes de seguir" FontSize="16" FontWeight="SemiBold" Foreground="#5C3B00" TextWrapping="Wrap"/>
-        <TextBlock Text="Cada programa marcado se cerrará justo antes de actualizarse. Si alguno pregunta si quieres guardar, tienes 30 segundos para responder; si no se cierra, se queda sin actualizar." FontSize="12.5" Foreground="#5C3B00" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        <TextBlock Text="Cada programa marcado se cerrará justo antes de actualizarse. Con OBS se cierran también los que usen sus archivos. Si alguno pregunta si quieres guardar, tienes 30 segundos para responder; si no se cierra, se queda sin actualizar." FontSize="12.5" Foreground="#5C3B00" TextWrapping="Wrap" Margin="0,3,0,0"/>
       </StackPanel>
     </Border>
     <Border Grid.Row="1" Background="White" BorderBrush="#E1E1E1" BorderThickness="1" CornerRadius="8" Padding="14,12,6,4">
