@@ -1,0 +1,3 @@
+# Pueden llevar el nombre del equipo, direcciones IP y reglas del firewall
+*.log
+*.wfw
