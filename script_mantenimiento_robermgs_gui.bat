@@ -242,7 +242,7 @@ $pasos = @(
        SinExe = 'Falta winget. Instala o actualiza "Instalador de aplicación" desde Microsoft Store.'
        Exe = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"; Args = 'upgrade --accept-source-agreements --disable-interactivity' }
     @{ Id = 'apps';     Icono = 0xE896; Nombre = 'Actualizar los programas'; Opcional = $true; Grupo = 'apps'; Utf8 = $true; Boton = 'Actualizar'
-       Info = 'Te enseña la lista, cierra solo los programas que vaya a actualizar e instala las versiones nuevas.'
+       Info = 'Te enseña la lista, cierra solo los programas que vaya a actualizar e instala las versiones nuevas. Las descargas suelen venir de la web oficial de cada fabricante.'
        Exe = $ps; Args = '' }
     # Red: cada opcion tiene su boton y se ejecuta sola
     @{ Id = 'conexion'; Icono = 0xE774; Nombre = 'Comprobar la conexión'; Opcional = $true; Boton = 'Comprobar'
@@ -739,6 +739,7 @@ function ElegirApps($lista) {
       <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>$filas</StackPanel></ScrollViewer>
     </Border>
     <StackPanel Grid.Row="2" Margin="0,12,0,14">
+      <TextBlock Text="Las descargas las hace winget, de Microsoft, normalmente desde la web oficial o el GitHub de cada fabricante. Antes de instalar, comprueba que el archivo es el esperado." FontSize="12.5" Foreground="$gris" TextWrapping="Wrap" Margin="0,0,0,6"/>
       <TextBlock Text="Al continuar aceptas las licencias de estos programas sin que se muestren." FontSize="12.5" Foreground="$gris" TextWrapping="Wrap" Margin="0,0,0,10"/>
       <CheckBox x:Name="Guardado" FontSize="14" FontWeight="SemiBold" IsChecked="False" Content="He guardado mi trabajo"/>
     </StackPanel>

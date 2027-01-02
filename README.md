@@ -62,6 +62,9 @@ Los pasos se ejecutan en este orden, y puedes desmarcar los que no quieras:
 
 Usa `winget`, el gestor de paquetes de Microsoft.
 
+> [!NOTE]
+> **¿De dónde salen los instaladores?** Normalmente, de la web oficial o del GitHub de cada fabricante, no de este repositorio. `winget` comprueba que el archivo descargado es el esperado (hash SHA256) antes de instalarlo. Las fichas con los enlaces están en un [catálogo público](https://github.com/microsoft/winget-pkgs) en el que colabora la comunidad. Para ver el enlace exacto de un programa: `winget show --id ID.DelPrograma`.
+
 - **Ver qué se puede actualizar.** Muestra la lista sin instalar nada.
 - **Actualizar los programas.** Enseña la lista, avisa de lo que se va a cerrar y actualiza uno a uno. Puedes desmarcar los que no quieras tocar y parar entre un programa y otro.
 
