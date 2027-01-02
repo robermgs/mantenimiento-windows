@@ -81,6 +81,145 @@ try {
     exit 0
 } catch { 'Error: ' + $_.Exception.Message; exit 1 }
 '@
+# Comun a buscar y actualizar programas. Las listas viajan en JSON con base64
+$guionComun = @'
+$ErrorActionPreference = 'SilentlyContinue'; $ProgressPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+function Di($t) { [Console]::WriteLine([string]$t) }
+function Empaquetar($o) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $o -Compress -Depth 5))) }
+$w = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+$v = ''; try { $v = & $w --version } catch { }
+if (-not $v) { Di 'No se encuentra winget'; exit 20 }
+
+$sesion = (Get-Process -Id $PID).SessionId
+# Nunca cerrar este programa ni la consola que lo contiene
+$mios = @($PID); $x = $PID
+for ($i = 0; $i -lt 10; $i++) {
+    $x = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $x)).ParentProcessId
+    if (-not $x -or $mios -contains $x) { break }
+    $mios += $x
+}
+$instalados = @(Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName })
+# Carpetas compartidas: si un programa dice estar aqui, no se usa para buscar procesos
+$vetadas = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:CommonProgramFiles, ${env:CommonProgramFiles(x86)}, $env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA, $env:USERPROFILE, (Join-Path $env:SystemDrive 'Users'), (Join-Path $env:LOCALAPPDATA 'Programs'), (Join-Path $env:LOCALAPPDATA 'Microsoft'), (Join-Path $env:ProgramFiles 'Microsoft'), (Join-Path $env:ProgramFiles 'WindowsApps')) | Where-Object { $_ }
+function Carpetas($nombre) {
+    $corto = $nombre.TrimEnd([char]0x2026); $cortado = $corto -ne $nombre
+    $patron = '^' + [regex]::Escape($corto) + '\s+[\d(v]'
+    $res = @()
+    foreach ($k in $instalados) {
+        $d = $k.DisplayName.Trim()
+        if (-not ($d -eq $corto -or $d -match $patron -or ($cortado -and $d.StartsWith($corto)))) { continue }
+        $c = ([string]$k.InstallLocation).Trim().Trim([char]34)
+        if (-not $c) {
+            $icono = (([string]$k.DisplayIcon) -replace ',\s*-?\d+\s*$', '').Trim().Trim([char]34)
+            if ($icono -match '\.exe$') { $c = Split-Path $icono }
+        }
+        $c = $c.TrimEnd([char]92)
+        if ($c -notmatch '^[A-Za-z]:\\.+' -or $vetadas -contains $c) { continue }
+        if (($c + [char]92).StartsWith($env:SystemRoot + [char]92, 'OrdinalIgnoreCase') -or $c -match '\\(Package Cache|Common Files)(\\|$)') { continue }
+        $res += $c
+    }
+    @($res | Select-Object -Unique)
+}
+function Abiertos($carpetas) {
+    if (-not @($carpetas).Count) { return }
+    foreach ($q in Get-Process) {
+        if ($q.SessionId -ne $sesion -or $mios -contains $q.Id -or -not $q.Path) { continue }
+        foreach ($c in $carpetas) { if ($q.Path.StartsWith($c + [char]92, 'OrdinalIgnoreCase')) { $q; break } }
+    }
+}
+'@
+$guionBuscar = $guionComun + @'
+
+$lineas = @(& $w upgrade --accept-source-agreements --disable-interactivity | ForEach-Object { [string]$_ })
+$rc = $LASTEXITCODE
+$n = -1
+for ($i = 1; $i -lt $lineas.Count; $i++) { if ($lineas[$i] -match '^-{10,}\s*$') { $n = $i; break } }
+if ($n -lt 0) {
+    $lineas | Where-Object { $_ -match '[A-Za-z]{3}' } | ForEach-Object { Di $_ }
+    if ($rc -eq 0 -or $rc -eq -1978335189 -or $rc -eq -1978335212) { Di ('@@APPS ' + (Empaquetar @())); exit 0 }
+    exit 21
+}
+# Las columnas empiezan donde empieza cada titulo, este en el idioma que este
+$col = @([regex]::Matches($lineas[$n - 1], '\S+') | ForEach-Object { $_.Index })
+if ($col.Count -lt 4) { Di 'No se entiende la lista de winget'; exit 22 }
+function Trozo($l, $i) {
+    if ($l.Length -le $col[$i]) { return '' }
+    $fin = if ($i + 1 -lt $col.Count) { [Math]::Min($l.Length, $col[$i + 1]) } else { $l.Length }
+    $l.Substring($col[$i], $fin - $col[$i]).Trim()
+}
+$apps = @()
+for ($i = $n + 1; $i -lt $lineas.Count; $i++) {
+    $l = $lineas[$i]
+    $id = Trozo $l 1; $nueva = Trozo $l 3
+    # La primera linea que no es de la tabla la termina
+    if (-not $id -or $id -match '\s' -or $nueva -notmatch '\d' -or $l[$col[1] - 1] -ne ' ') { break }
+    $nombre = Trozo $l 0
+    $procs = @(Abiertos (Carpetas $nombre) | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    $apps += @{ id = $id; nombre = $nombre; actual = (Trozo $l 2); nueva = $nueva; procs = $procs }
+    Di ($nombre + ': ' + (Trozo $l 2) + ' -> ' + $nueva + $(if ($procs.Count) { ' (abierto: ' + ($procs -join ', ') + ')' }))
+}
+if (-not $apps.Count) { Di 'No se entiende la lista de winget'; exit 22 }
+Di ('@@APPS ' + (Empaquetar $apps))
+exit 0
+'@
+$guionActualizar = $guionComun + @'
+
+$datos = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('#DATOS#')) | ConvertFrom-Json
+function Cerrar($carpetas) {
+    # Con ventana se pide que cierre, para que pueda preguntar si guardar. Sin ventana se termina
+    for ($t = 0; $t -lt 30; $t++) {
+        $con = @(Abiertos $carpetas | Where-Object { $_.MainWindowHandle -ne 0 })
+        if (-not $con.Count) { break }
+        foreach ($q in $con) { [void]$q.CloseMainWindow() }
+        Start-Sleep -Seconds 1
+    }
+    if ($con.Count) { return $false }
+    Abiertos $carpetas | Stop-Process -Force
+    Start-Sleep -Milliseconds 700
+    return (@(Abiertos $carpetas).Count -eq 0)
+}
+$bien = 0; $mal = @(); $sin = 0; $reinicio = $false; $k = 0
+$total = @($datos.apps).Count
+foreach ($a in $datos.apps) {
+    if (Test-Path -LiteralPath $datos.parar) { $sin = $total - $k; break }
+    Di ('@@PCT ' + [int](100 * $k / $total))
+    $k++
+    Di ('@@AHORA ' + $a.nombre + ' (' + $k + ' de ' + $total + ')')
+    Di ''
+    Di ('* ' + $a.nombre)
+    $carpetas = @(Carpetas $a.nombre)
+    $antes = @(Abiertos $carpetas | ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+    if ($antes.Count) {
+        Di ('Cerrando: ' + ($antes -join ', '))
+        if (-not (Cerrar $carpetas)) { Di 'No se ha cerrado. Se deja sin actualizar.'; $mal += ($a.nombre + ' (sigue abierto)'); continue }
+    }
+    # Un id cortado por winget se busca por su comienzo; si hay dudas, winget no instala nada
+    $quien = @('--id', $a.id, '--exact')
+    if ($a.id.EndsWith([string][char]0x2026)) { $quien = @('--id', $a.id.TrimEnd([char]0x2026)) }
+    & $w upgrade $quien --silent --accept-source-agreements --accept-package-agreements --disable-interactivity |
+        Where-Object { $_ -match '[A-Za-z]{3}' -and $_ -notmatch '[\u2580-\u259F%]' } | ForEach-Object { Di $_ }
+    $rc = $LASTEXITCODE; $h = '{0:X8}' -f $rc
+    if ($rc -eq 0 -or $h -eq '8A15002B') { $bien++; Di 'Hecho'; continue }
+    if ($h -eq '8A150109' -or $rc -eq 3010) { $bien++; $reinicio = $true; Di 'Hecho, falta reiniciar'; continue }
+    $motivo = switch ($h) {
+        '8A150056' { 'no admite actualizarse como administrador, hazlo desde el propio programa' }
+        '8A150101' { 'sigue abierto' }
+        '8A150103' { 'sigue abierto' }
+        '8A150111' { 'lo usa otro programa' }
+        '8A150102' { 'hay otra instalación en marcha' }
+        '8A150105' { 'no queda espacio en el disco' }
+        '8A150107' { 'no hay Internet' }
+        '8A15010A' { 'hay que reiniciar antes' }
+        '8A15010C' { 'cancelada' }
+        '8A15010F' { 'lo bloquea tu organización' }
+        default { 'error 0x' + $h }
+    }
+    Di ('No se ha actualizado: ' + $motivo); $mal += ($a.nombre + ' (' + $motivo + ')')
+}
+Di ('@@RES ' + (Empaquetar @{ bien = $bien; mal = $mal; sin = $sin; total = $total; reinicio = $reinicio }))
+exit 0
+'@
 $ps = "$sys\WindowsPowerShell\v1.0\powershell.exe"
 function ArgsPs([string]$guion) { '-NoProfile -ExecutionPolicy Bypass -Command "' + $guion + '"' }
 $ie = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
@@ -97,6 +236,14 @@ $pasos = @(
     @{ Id = 'limpieza'; Icono = 0xE74D; Nombre = 'Liberar espacio'
        Info = 'Borra componentes antiguos. Algunas actualizaciones ya no se podrán desinstalar.'
        Exe = "$sys\Dism.exe";   Args = '/Online /Cleanup-Image /StartComponentCleanup' }
+    # Programas: winget escribe en UTF-8. Con permisos de administrador no pide permiso en cada programa
+    @{ Id = 'appsver';  Icono = 0xE721; Nombre = 'Ver qué se puede actualizar'; Opcional = $true; Grupo = 'apps'; Utf8 = $true; Boton = 'Buscar'
+       Info = 'Busca versiones nuevas de tus programas. No instala nada.'
+       SinExe = 'Falta winget. Instala o actualiza "Instalador de aplicación" desde Microsoft Store.'
+       Exe = "$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe"; Args = 'upgrade --accept-source-agreements --disable-interactivity' }
+    @{ Id = 'apps';     Icono = 0xE896; Nombre = 'Actualizar los programas'; Opcional = $true; Grupo = 'apps'; Utf8 = $true; Boton = 'Actualizar'
+       Info = 'Te enseña la lista, cierra solo los programas que vaya a actualizar e instala las versiones nuevas.'
+       Exe = $ps; Args = '' }
     # Red: cada opcion tiene su boton y se ejecuta sola
     @{ Id = 'conexion'; Icono = 0xE774; Nombre = 'Comprobar la conexión'; Opcional = $true; Boton = 'Comprobar'
        Info = 'Busca en qué punto falla. No cambia nada en el equipo.'
@@ -153,6 +300,8 @@ catch { $oem = [Text.Encoding]::GetEncoding(850) }
 $S = @{ Activo = $false; Parar = $false; Cola = $null; Paso = $null; Proc = $null; Tarea = $null
         Dec = $null; Resto = ''; Salida = ''; DismMal = $false; Reiniciar = $false; Avisos = 0
         Total = 0; Hechos = 0; Inicio = $null; Consejos = @(); Notas = @()
+        Encontradas = $null; Elegidas = $null; Resultado = $null
+        Ficha = (Join-Path $env:TEMP "mantenimiento_parar_$PID.txt")
         Buf = (New-Object byte[] 8192); Log = $null }
 
 # --- Registro: junto al script o, si no se puede escribir ahi, en TEMP ---
@@ -162,7 +311,7 @@ try { [IO.File]::AppendAllText($S.Log, '') } catch { $S.Log = Join-Path $env:TEM
 # --- Ventana ---
 $verde = '#107C10'; $rojo = '#C42B1C'; $ambar = '#9D5D00'; $gris = '#606060'; $azul = '#005FB8'
 
-$bloques = @{ normal = ''; red = ''; delicada = '' }; $num = 0
+$bloques = @{ normal = ''; apps = ''; red = ''; delicada = '' }; $num = 0
 foreach ($p in $pasos) {
     if ($p.Opcional) {
         $rotulo = $p.Nombre; $cursor = 'Arrow'
@@ -171,7 +320,7 @@ foreach ($p in $pasos) {
             $lista = '<ComboBox x:Name="Lista_servidores" SelectedIndex="0" FontSize="13" Margin="0,6,0,2" HorizontalAlignment="Left" MinWidth="210" AutomationProperties.Name="Servidores DNS"><ComboBoxItem Content="Automático (los del router)"/><ComboBoxItem Content="Cloudflare (1.1.1.1)"/><ComboBoxItem Content="Google (8.8.8.8)"/></ComboBox>'
         }
         $mando = "<Button x:Name=`"Hacer_$($p.Id)`" Tag=`"$($p.Id)`" Grid.Column=`"2`" Style=`"{StaticResource BotonBase}`" Content=`"$($p.Boton)`" FontSize=`"13`" Padding=`"12,6`" MinWidth=`"94`" VerticalAlignment=`"Center`"/>"
-        $grupo = if ($p.Delicada) { 'delicada' } else { 'red' }
+        $grupo = if ($p.Grupo) { $p.Grupo } elseif ($p.Delicada) { 'delicada' } else { 'red' }
     } else {
         $num++; $rotulo = "$num. $($p.Nombre)"; $cursor = 'Hand'; $lista = ''; $grupo = 'normal'
         $mando = "<CheckBox x:Name=`"Check_$($p.Id)`" Grid.Column=`"2`" IsChecked=`"True`" VerticalAlignment=`"Center`" AutomationProperties.Name=`"$($p.Nombre)`"><CheckBox.LayoutTransform><ScaleTransform ScaleX=`"1.35`" ScaleY=`"1.35`"/></CheckBox.LayoutTransform></CheckBox>"
@@ -243,6 +392,8 @@ $xaml = @"
     <ScrollViewer x:Name="VistaPasos" Grid.Row="1" VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="0,0,6,0">
         $($bloques.normal)
+        <TextBlock Text="Programas" FontSize="15" FontWeight="SemiBold" Foreground="#1B1B1B" Margin="2,12,0,8"/>
+        $($bloques.apps)
         <TextBlock Text="Problemas de conexión" FontSize="15" FontWeight="SemiBold" Foreground="#1B1B1B" Margin="2,12,0,8"/>
         $($bloques.red)
         <Button x:Name="Delicadas" Style="{StaticResource BotonBase}" Content="Mostrar opciones delicadas" FontSize="13" Padding="14,7" Margin="0,2,0,10" HorizontalAlignment="Left"/>
@@ -317,6 +468,8 @@ function Procesar([string]$t) {
     $partes = ($S.Resto + $t) -split "[\r\n]+"
     $S.Resto = $partes[-1]
     foreach ($linea in $partes) {
+        if ($linea.TrimStart([char]0xFEFF).StartsWith('@@')) { continue }
+        if ($S.Paso.Utf8) { continue }   # sus porcentajes son de cada descarga, no del total
         $m = [regex]::Matches($linea, '(\d{1,3})(?:[.,]\d+)?\s?%(?!\d)')
         if ($m.Count) {
             $v = [Math]::Min(100, [int]$m[$m.Count - 1].Groups[1].Value)
@@ -326,7 +479,20 @@ function Procesar([string]$t) {
     }
     for ($i = 0; $i -lt $partes.Count - 1; $i++) { Volcar $partes[$i] }
 }
+function Desempaquetar([string]$b64) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json }
 function Volcar([string]$linea) {
+    $linea = $linea.TrimStart([char]0xFEFF)
+    # Avisos internos de los guiones de programas: no van al registro
+    if ($linea -match '^@@(\w+) (.*)$') {
+        $que = $Matches[1]; $valor = $Matches[2].Trim()
+        if     ($que -eq 'APPS')  { $S.Encontradas = @(Desempaquetar $valor | ForEach-Object { $_ }) }
+        elseif ($que -eq 'RES')   { $S.Resultado = Desempaquetar $valor }
+        elseif ($que -eq 'PCT')   { Avance ([int]$valor) }
+        elseif ($que -eq 'AHORA') { Estado $S.Paso "Actualizando $valor" $azul }
+        return
+    }
+    # Animaciones y barras de winget
+    if ($S.Paso.Utf8 -and ($linea -match '^[\s\\|/\-]{1,12}$' -or $linea -match '[\u2580-\u259F]')) { return }
     if ($linea.Trim() -and $linea -notmatch '\d\s?%(?!\d)') {
         $S.Salida += " $linea"
         Escribir $linea.TrimEnd()
@@ -363,7 +529,7 @@ function Siguiente {
             return
         } catch {
             Escribir "No se ha podido ejecutar: $($_.Exception.Message)"
-            Problema $p 'No se ha podido ejecutar' $rojo $mal 'Mira los detalles para ver por qué no ha arrancado algún paso.'
+            Problema $p 'No se ha podido ejecutar' $rojo $mal $(if ($p.SinExe) { $p.SinExe } else { 'Mira los detalles para ver por qué no ha arrancado algún paso.' })
             if ($p.Id -eq 'dism') { $S.DismMal = $true }
             $p.Tarjeta.BorderBrush = '#E1E1E1'
             $S.Hechos++
@@ -377,6 +543,16 @@ function Preparar($p) {
         $copia = Join-Path ([IO.Path]::GetDirectoryName($S.Log)) "firewall_$(Get-Date -Format 'yyyyMMdd_HHmmss').wfw"
         $p.Args = "/d /s /c `"netsh advfirewall export `"$copia`" && netsh advfirewall reset`""
         Escribir "Copia de las reglas: $copia"
+    }
+    if ($p.Id -eq 'apps') {
+        $S.Encontradas = $null; $S.Resultado = $null
+        if ($S.Elegidas) {
+            $json = ConvertTo-Json -InputObject @{ apps = @($S.Elegidas | ForEach-Object { @{ id = $_.id; nombre = $_.nombre } }); parar = $S.Ficha } -Compress -Depth 5
+            $p.Args = ArgsPs ($guionActualizar.Replace('#DATOS#', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))))
+        } else {
+            Estado $p 'Buscando versiones nuevas...' $azul
+            $p.Args = ArgsPs $guionBuscar
+        }
     }
     if ($p.Id -eq 'servidores') {
         $v4 = ''; $v6 = ''
@@ -426,6 +602,35 @@ function Evaluar($p, [int]$rc) {
             16 { Problema $p 'Hay Internet, pero las webs no abren' $ambar $ojo 'Puede ser un proxy, un antivirus o un wifi que pide iniciar sesión. Mira los detalles.' }
             default { Problema $p "No se ha podido comprobar (código $rc)" $ambar $ojo 'Mira los detalles de la conexión.' }
         }
+    }
+    elseif ($p.Id -eq 'apps') {
+        if ($rc -eq 20) { Problema $p 'Falta winget' $ambar $ojo 'Instala o actualiza "Instalador de aplicación" desde Microsoft Store.' }
+        elseif ($S.Elegidas) {
+            $res = $S.Resultado
+            if (-not $res) { Problema $p "Se ha cortado a medias (código $rc)" $rojo $mal 'Mira en los detalles por qué programa iba.'; return }
+            if ($res.reinicio) { $S.Reiniciar = $true }
+            $fallos = @($res.mal | Where-Object { $_ })
+            if ($fallos.Count) {
+                Problema $p "Actualizados $($res.bien) de $($res.total). Sin actualizar: $($fallos -join ', ')" $ambar $ojo 'Cierra los programas que hayan quedado abiertos y repite, o actualízalos desde el propio programa.'
+            }
+            elseif ($res.sin) { Estado $p "Actualizados $($res.bien) de $($res.total). El resto no se ha tocado" $gris $salto }
+            else { Estado $p "Programas actualizados: $($res.bien)" $verde $bien }
+            $p.Ver.Visibility = 'Visible'
+        }
+        elseif ($rc -ne 0 -or $null -eq $S.Encontradas) { Problema $p "No se ha podido buscar (código $rc)" $ambar $ojo 'Comprueba que tienes Internet y mira los detalles.' }
+        elseif (-not $S.Encontradas.Count) { Estado $p 'Todo está al día' $verde $bien }
+        else { Estado $p "Actualizaciones disponibles: $($S.Encontradas.Count)" $azul; $S.Notas += 'Todavía no se ha actualizado nada.' }
+    }
+    elseif ($p.Grupo -eq 'apps') {
+        if ($rc -in -1978335189, -1978335212) { Estado $p 'Todo está al día' $verde $bien }
+        elseif ($p.Id -eq 'appsver' -and $rc -eq 0) {
+            if ($txt -match '(\d+) (actualizaci\S+ disponible|upgrades? available)') {
+                Estado $p "Actualizaciones disponibles: $($Matches[1])" $azul
+                $S.Notas += 'Mira la lista en los detalles y, si estás de acuerdo, pulsa Actualizar.'
+            } else { Estado $p 'Búsqueda terminada' $verde $bien; $S.Notas += 'Mira el resultado en los detalles.' }
+            $p.Ver.Visibility = 'Visible'
+        }
+        elseif ($p.Id -eq 'appsver') { Problema $p "No se ha podido buscar (código $rc)" $ambar $ojo 'Comprueba que tienes Internet y mira los detalles.' }
     }
     elseif ($p.Opcional) {
         # netsh puede devolver error por una sola clave protegida aunque el resto se restablezca
@@ -492,6 +697,67 @@ function Terminar {
     }
     $subtitulo.Text = $frases -join ' '
     Escribir "`r`n$($titulo.Text). $($subtitulo.Text)"
+
+    # Tras buscar, se ensena la lista y, si se acepta, se vuelve a lanzar el paso para actualizar
+    $S.Elegidas = $null
+    $lista = @($S.Encontradas | Where-Object { $_ }); $S.Encontradas = $null
+    if ($lista.Count) {
+        $elegidas = @(ElegirApps $lista)
+        if ($elegidas.Count) {
+            $S.Elegidas = $elegidas
+            Remove-Item -LiteralPath $S.Ficha -Force -ErrorAction SilentlyContinue
+            Empezar @($pasos | Where-Object { $_.Id -eq 'apps' })
+        }
+    }
+}
+
+function ElegirApps($lista) {
+    $filas = ''; $i = 0
+    foreach ($a in $lista) {
+        $nom = [Security.SecurityElement]::Escape($a.nombre)
+        $ver = [Security.SecurityElement]::Escape("$($a.actual) → $($a.nueva)")
+        $abre = ''
+        if (@($a.procs).Count) {
+            $abre = "<TextBlock FontSize=`"12.5`" FontWeight=`"SemiBold`" Foreground=`"$ambar`" TextWrapping=`"Wrap`">Se cerrará: $([Security.SecurityElement]::Escape(@($a.procs) -join ', '))</TextBlock>"
+        }
+        $filas += "<CheckBox x:Name=`"App_$i`" IsChecked=`"True`" Margin=`"0,0,0,10`"><StackPanel Margin=`"6,0,0,0`"><TextBlock FontSize=`"13.5`" FontWeight=`"SemiBold`" TextWrapping=`"Wrap`">$nom</TextBlock><TextBlock FontSize=`"12.5`" Foreground=`"$gris`" TextWrapping=`"Wrap`">$ver</TextBlock>$abre</StackPanel></CheckBox>"
+        $i++
+    }
+    $dlg = [Windows.Markup.XamlReader]::Parse(@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Actualizar los programas" Width="500" Height="600" MinWidth="420" MinHeight="460" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="#F3F3F3" FontFamily="Segoe UI" UseLayoutRounding="True">
+  <Grid Margin="20,16,20,16">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Border Background="#FFF4CE" BorderBrush="#E5C365" BorderThickness="1" CornerRadius="8" Padding="14,11" Margin="0,0,0,12">
+      <StackPanel>
+        <TextBlock Text="Guarda todo tu trabajo antes de seguir" FontSize="16" FontWeight="SemiBold" Foreground="#5C3B00" TextWrapping="Wrap"/>
+        <TextBlock Text="Cada programa marcado se cerrará justo antes de actualizarse. Si alguno pregunta si quieres guardar, tienes 30 segundos para responder; si no se cierra, se queda sin actualizar." FontSize="12.5" Foreground="#5C3B00" TextWrapping="Wrap" Margin="0,3,0,0"/>
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Background="White" BorderBrush="#E1E1E1" BorderThickness="1" CornerRadius="8" Padding="14,12,6,4">
+      <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>$filas</StackPanel></ScrollViewer>
+    </Border>
+    <StackPanel Grid.Row="2" Margin="0,12,0,14">
+      <TextBlock Text="Al continuar aceptas las licencias de estos programas sin que se muestren." FontSize="12.5" Foreground="$gris" TextWrapping="Wrap" Margin="0,0,0,10"/>
+      <CheckBox x:Name="Guardado" FontSize="14" FontWeight="SemiBold" IsChecked="False" Content="He guardado mi trabajo"/>
+    </StackPanel>
+    <DockPanel Grid.Row="3" LastChildFill="False">
+      <Button x:Name="Continuar" DockPanel.Dock="Left" Content="Continuar" MinWidth="120" IsEnabled="False"/>
+      <Button x:Name="Cancelar" DockPanel.Dock="Right" Content="Cancelar" MinWidth="100" IsCancel="True"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"@)
+    $dlg.Owner = $form
+    $bSeguir = $dlg.FindName('Continuar'); $cGuardado = $dlg.FindName('Guardado')
+    $bSeguir.Style = $form.FindResource('BotonPrincipal'); $dlg.FindName('Cancelar').Style = $form.FindResource('BotonBase')
+    $S.Seguir = $false
+    $cGuardado.Add_Click({ $bSeguir.IsEnabled = [bool]$cGuardado.IsChecked })
+    $bSeguir.Add_Click({ $S.Seguir = $true; $dlg.Close() })
+    [void]$dlg.ShowDialog()
+    if (-not $S.Seguir) { return }
+    for ($i = 0; $i -lt $lista.Count; $i++) { if ($dlg.FindName("App_$i").IsChecked) { $lista[$i] } }
 }
 
 # --- Eventos ---
@@ -513,7 +779,7 @@ $timer.Add_Tick({
             }
             if (-not $S.Dec) {
                 $utf16 = [Array]::IndexOf($S.Buf, [byte]0, 0, $n) -ge 0
-                $S.Dec = if ($utf16) { [Text.Encoding]::Unicode.GetDecoder() } else { $oem.GetDecoder() }
+                $S.Dec = if ($S.Paso.Utf8) { [Text.Encoding]::UTF8.GetDecoder() } elseif ($utf16) { [Text.Encoding]::Unicode.GetDecoder() } else { $oem.GetDecoder() }
             }
             $car = New-Object char[] ($n + 2)
             $k = $S.Dec.GetChars($S.Buf, 0, $n, $car, 0)
@@ -545,8 +811,8 @@ function Empezar($elegidos) {
     $S.Total = @($elegidos).Count; $S.Hechos = 0; $S.Inicio = [DateTime]::Now; $S.Consejos = @(); $S.Notas = @()
     $barra.Visibility = 'Visible'
     $bIniciar.Visibility = 'Collapsed'
-    $bParar.Visibility = if ($S.Total -gt 1) { 'Visible' } else { 'Collapsed' }
-    $bParar.IsEnabled = $true; $bParar.Content = 'Parar tras este paso'
+    $bParar.Visibility = if ($S.Total -gt 1 -or $S.Elegidas) { 'Visible' } else { 'Collapsed' }
+    $bParar.IsEnabled = $true; $bParar.Content = if ($S.Elegidas) { 'Parar tras este programa' } else { 'Parar tras este paso' }
     Resaltar $false
     Escribir "`r`n==== $(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') - $env:COMPUTERNAME ===="
     Siguiente
@@ -565,8 +831,10 @@ foreach ($p in ($pasos | Where-Object { $_.Opcional })) {
         param($o, $e)
         if ($S.Activo) { return }
         $q = $pasos | Where-Object { $_.Id -eq $o.Tag }
-        if ($q.Delicada) {
-            $r = [Windows.MessageBox]::Show("Opción delicada: $($q.Nombre)`n`n$($q.Aviso)`n`nNo sigas si estás conectado en remoto.`n`n¿Quieres continuar?", $form.Title, 'YesNo', 'Warning', 'No')
+        if ($q.Aviso) {
+            $cabeza = if ($q.Delicada) { "Opción delicada: $($q.Nombre)" } else { $q.Nombre }
+            $remoto = if ($q.Delicada) { "`n`nNo sigas si estás conectado en remoto." } else { '' }
+            $r = [Windows.MessageBox]::Show("$cabeza`n`n$($q.Aviso)$remoto`n`n¿Quieres continuar?", $form.Title, 'YesNo', 'Warning', 'No')
             if ("$r" -ne 'Yes') { return }
         }
         Empezar @($q)
@@ -578,7 +846,11 @@ $bDelicadas.Add_Click({
     $bDelicadas.Content = if ($ver) { 'Ocultar opciones delicadas' } else { 'Mostrar opciones delicadas' }
     if ($ver) { $panelDelicadas.UpdateLayout(); $bDelicadas.BringIntoView() }
 })
-$bParar.Add_Click({ $S.Parar = $true; $bParar.IsEnabled = $false; $bParar.Content = 'Terminando este paso...' })
+$bParar.Add_Click({
+    $S.Parar = $true; $bParar.IsEnabled = $false; $bParar.Content = 'Terminando...'
+    # El guion que actualiza mira si existe este archivo antes de cada programa
+    if ($S.Elegidas) { try { [IO.File]::WriteAllText($S.Ficha, '') } catch { } }
+})
 $bDetalles.Add_Click({ VerDetalles ("$($texto.Visibility)" -ne 'Visible') })
 foreach ($p in $pasos) {
     $p.Ver.Add_Click({

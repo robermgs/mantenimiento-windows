@@ -4,15 +4,15 @@
 
 # Mantenimiento de Windows
 
-Revisa el disco, repara Windows, libera espacio y arregla la conexión desde una sola ventana, sin escribir comandos.
+Revisa el disco, repara Windows, libera espacio, actualiza tus programas y arregla la conexión desde una sola ventana, sin escribir comandos.
 
-Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vienen con Windows, como `chkdsk`, `DISM`, `sfc`, `ipconfig` y `netsh`.
+Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vienen con Windows, como `chkdsk`, `DISM`, `sfc`, `ipconfig`, `netsh` y `winget`.
 
 ![Probado en Windows 11 24H2](https://img.shields.io/badge/probado%20en-Windows%2011%2024H2-005FB8?style=for-the-badge)
 ![Un solo archivo .bat](https://img.shields.io/badge/un%20solo%20archivo-.bat-00A6D6?style=for-the-badge)
 [![Licencia MIT](https://img.shields.io/badge/licencia-MIT-107C10?style=for-the-badge)](LICENSE)
 
-**[⬇️ Ir a la descarga](script_mantenimiento_robermgs_gui.bat)** · [Cómo se usa](#cómo-se-usa) · [Mantenimiento](#mantenimiento) · [Problemas de conexión](#problemas-de-conexión) · [Opciones delicadas](#opciones-delicadas) · [Antes de usarlo](#antes-de-usarlo)
+**[⬇️ Ir a la descarga](script_mantenimiento_robermgs_gui.bat)** · [Cómo se usa](#cómo-se-usa) · [Mantenimiento](#mantenimiento) · [Programas](#programas) · [Problemas de conexión](#problemas-de-conexión) · [Opciones delicadas](#opciones-delicadas) · [Antes de usarlo](#antes-de-usarlo)
 
 ## ¿Qué te pasa?
 
@@ -21,6 +21,7 @@ Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vien
 | 🐌 Windows se cuelga o da errores raros | [Mantenimiento](#mantenimiento), con todo marcado |
 | 🔄 Las actualizaciones fallan | [Mantenimiento](#mantenimiento), con todo marcado |
 | 💾 Te falta espacio en el disco | **Liberar espacio**, el paso 4 |
+| 📦 Tienes programas sin actualizar | **Ver qué se puede actualizar**, que no instala nada |
 | 🌐 No tienes Internet | **Comprobar la conexión**, que no cambia nada |
 | 🔍 Una web concreta no carga | **Vaciar la caché de DNS** |
 
@@ -30,7 +31,7 @@ Es un único archivo `.bat`. No instala nada y solo usa herramientas que ya vien
 
 1. Abre [`script_mantenimiento_robermgs_gui.bat`](script_mantenimiento_robermgs_gui.bat) y pulsa **Download raw file**, arriba a la derecha.
 2. Ábrelo con doble clic y acepta el permiso de administrador.
-3. Pulsa **Empezar** para hacer el mantenimiento o usa los botones de conexión.
+3. Pulsa **Empezar** para hacer el mantenimiento o usa los botones de programas y de conexión.
 
 > [!TIP]
 > El mantenimiento puede tardar bastante y a ratos parecer parado. Es normal, y puedes seguir usando el equipo.
@@ -56,6 +57,27 @@ Los pasos se ejecutan en este orden, y puedes desmarcar los que no quieras:
 
 > [!NOTE]
 > **El orden importa.** SFC saca las copias buenas del almacén de componentes, así que primero hay que reparar ese almacén con DISM. Si el paso 2 falla, el 4 se omite.
+
+## Programas
+
+Usa `winget`, el gestor de paquetes de Microsoft.
+
+- **Ver qué se puede actualizar.** Muestra la lista sin instalar nada.
+- **Actualizar los programas.** Enseña la lista, avisa de lo que se va a cerrar y actualiza uno a uno. Puedes desmarcar los que no quieras tocar y parar entre un programa y otro.
+
+> [!WARNING]
+> **Guarda tu trabajo antes de continuar.** Cada programa se cierra justo antes de actualizarse. Si tiene ventanas abiertas, se le pide que se cierre y tienes 30 segundos para responder si pregunta por guardar. Si no se cierra, se queda sin actualizar. Lo que siga en segundo plano sin ventana se cierra a la fuerza.
+
+- **Acepta las licencias** de los programas marcados sin mostrarlas.
+- **No siempre sabe qué está abierto.** Busca los procesos por la carpeta de instalación. Si Windows no la tiene registrada, no avisará, pero el instalador puede cerrar el programa igualmente.
+- **Algunos programas no se pueden actualizar como administrador.** Saldrán como fallo y tendrás que actualizarlos desde el propio programa.
+- **No vuelve a abrir** lo que ha cerrado.
+
+Para que no toque nunca un programa concreto, fíjalo antes:
+
+```bat
+winget pin add --id ID.DelPrograma --blocking
+```
 
 ## Problemas de conexión
 
@@ -98,7 +120,8 @@ netsh advfirewall import "ruta\firewall_FECHA.wfw"
 
 - Windows 11 o Windows 10. Probado en Windows 11 24H2. En Windows 10 está sin probar.
 - Permisos de administrador.
-- Conexión a Internet para el paso 2, porque DISM suele descargar los archivos de Windows Update.
+- Conexión a Internet para actualizar programas y para el paso 2, porque DISM suele descargar los archivos de Windows Update.
+- `winget` para actualizar programas. Viene con Windows 11. Si falta, instala **Instalador de aplicación** desde Microsoft Store.
 
 ## Antes de usarlo
 
